@@ -18,6 +18,7 @@ import {
   isTimelineEntryTweet,
 } from '~utils/twe_utils';
 import { DevLog, } from '~utils/devUtils';
+import { isUserTimelineEndpoint } from './userTimelineEndpoint';
 
 interface UserTweetsResponse {
   data: {
@@ -35,10 +36,8 @@ interface UserTweetsResponse {
   };
 }
 
-// https://twitter.com/i/api/graphql/H8OOoI-5ZE4NxgRr8lfyWg/UserTweets
-// https://twitter.com/i/api/graphql/Q6aAvPw7azXZbqXzuqTALA/UserTweetsAndReplies
 export const UserTweetsInterceptor: Interceptor = (req, res) => {
-  if (!/\/graphql\/.+\/UserTweets/.test(req.url)) {
+  if (!isUserTimelineEndpoint(req.url)) {
     return;
   }
 
