@@ -1,19 +1,15 @@
 import type { PlasmoCSConfig } from "plasmo"
 
-import { sendToBackground } from "@plasmohq/messaging"
-
-import { BookmarksInterceptor } from "~InterceptorModules/Bookmarks"
-import { FavoriteTweetInterceptor } from "~InterceptorModules/favoriteTweet"
-import { FollowersInterceptor } from "~InterceptorModules/followers"
-import { FollowingInterceptor } from "~InterceptorModules/following"
-import { HomeTimelineInterceptor } from "~InterceptorModules/home-timeline"
-import { LikedTweetsInterceptor, LikesInterceptor } from "~InterceptorModules/likedTweets"
-import { TweetDetailInterceptor } from "~InterceptorModules/tweet-detail"
-import { UserTweetsInterceptor } from "~InterceptorModules/user-tweets"
-import { DevLog, isDev} from "~utils/devUtils"
-import { EndpointsInterceptor } from "~InterceptorModules/endpoints"
-import { SearchTimelineInterceptor } from "~InterceptorModules/search-timeline"
-import { ListTweetsInterceptor } from "~InterceptorModules/listTweets"
+import {
+  classifyGraphqlEndpoint,
+  normalizeGraphqlPayloadForFirehose
+} from "~InterceptorModules/graphqlPayloadAdapter"
+import {
+  createPayloadDeduper,
+  installFetchInterceptor,
+  installRelayHook
+} from "~InterceptorModules/relayHook"
+import { DevLog } from "~utils/devUtils"
 
 //inspo: https://github.com/prinsss/twitter-web-exporter/blob/main/src/core/extensions/manager.ts#L59
 export const config: PlasmoCSConfig = {
@@ -22,10 +18,8 @@ export const config: PlasmoCSConfig = {
   world: "MAIN"
 }
 
-// content.ts
 const injectInterceptor = () => {
   // Only run if we're in the top window
-  const interceptDataKey = "__interceptedData"
   if (window && window.self && window.self === window.top) {
     // Flag to ensure one-time execution
     const xhrInterceptorKey = "__xhrInterceptorInitialized"
@@ -33,45 +27,78 @@ const injectInterceptor = () => {
       // @ts-ignore
       window[xhrInterceptorKey] = true
 
-      const Interceptors = [
-        LikedTweetsInterceptor,
-        ListTweetsInterceptor,
-        HomeTimelineInterceptor,
-        TweetDetailInterceptor,
-        UserTweetsInterceptor,
-        SearchTimelineInterceptor
-      ]
-      if(isDev) {
-        //Interceptors.push(EndpointsInterceptor)
-      }
-      
+      const deduper = createPayloadDeduper()
 
-      const inter = function (req, res) {
-        if (
-          req.url.includes("video.twimg.com") //|| req.url.includes("api/1.1") || req.url.includes("api/2") || req.url.includes("x.com/1.1") ||   req.url.includes("i/api/fleets/v1/") || req.url.includes("ExploreSidebar")
-        )
+      const dispatchGraphqlPayload = (
+        urlOrOperation: string,
+        rawPayload: string | Record<string, unknown>,
+        source: "relay" | "fetch" | "xhr"
+      ) => {
+        if (!urlOrOperation || urlOrOperation.includes("video.twimg.com")) {
           return
-
-        for (const interceptor of Interceptors) {
-          interceptor(req, res)
         }
+
+        const type = classifyGraphqlEndpoint(urlOrOperation)
+        if (!type) {
+          return
+        }
+
+        const normalizedJson = normalizeGraphqlPayloadForFirehose(rawPayload, type)
+        if (!normalizedJson) {
+          return
+        }
+
+        if (deduper.isDuplicate(type, normalizedJson)) {
+          return
+        }
+
+        const eventObject = {
+          detail: {
+            data: normalizedJson,
+            type,
+            timestamp: new Date().toISOString()
+          }
+        }
+        DevLog(`Intercepted ${type} via ${source}`, eventObject)
+        window.dispatchEvent(
+          new CustomEvent("dataInterceptedEvent", eventObject)
+        )
       }
 
+      // 1. x-web Relay hook: captures both SSR-streamed initial payloads and client-side Relay queries.
+      installRelayHook(window as any, ({ operationName, response }) => {
+        dispatchGraphqlPayload(operationName, response, "relay")
+      })
+
+      // 2. fetch() hook: captures x-web GraphQL fetch calls (and any non-Relay GraphQL fetches).
+      installFetchInterceptor(
+        window as any,
+        (url) => classifyGraphqlEndpoint(url) !== null,
+        ({ url, responseText }) => {
+          dispatchGraphqlPayload(url, responseText, "fetch")
+        }
+      )
+
+      // 3. XHR hook: preserves support for legacy rweb GraphQL XHR requests.
       const xhrOpen = window.XMLHttpRequest.prototype.open
       const xhrSend = window.XMLHttpRequest.prototype.send
 
       window.XMLHttpRequest.prototype.open = function (method, url) {
-        // Store request details on the XHR instance
         this._requestDetails = {
           method,
-          url,
+          url: typeof url === "string" ? url : url?.toString?.() ?? "",
           requestBody: null
         }
 
         this.addEventListener("load", () => {
-          const body = this._requestDetails.requestBody;
-          delete this._requestDetails;
-          inter({ method, url, body: body }, this)
+          const details = this._requestDetails
+          delete this._requestDetails
+          if (!details?.url) {
+            return
+          }
+          if (typeof this.responseText === "string" && this.responseText.length > 0) {
+            dispatchGraphqlPayload(details.url, this.responseText, "xhr")
+          }
         })
 
         xhrOpen.apply(this, arguments)
